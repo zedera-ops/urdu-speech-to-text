@@ -72,7 +72,7 @@ worker.onmessage = ({ data }) => {
     updateButtons(); pump();
   } else if (data.type === 'result') {
     const cb = callbacks.get(data.id); callbacks.delete(data.id);
-    busy = false; cb?.(null, data.text, data.ms); pump();
+    busy = false; cb?.(null, data.text, data.ms); pump(); if (!jobs.length && !busy) onIdle();
   } else if (data.type === 'error') {
     if (data.during === 'load') {
       loading = false; $('bar').hidden = true;
@@ -81,7 +81,7 @@ worker.onmessage = ({ data }) => {
       updateButtons();
     } else {
       const cb = callbacks.get(data.id); callbacks.delete(data.id);
-      busy = false; cb?.(new Error(data.message)); pump();
+      busy = false; cb?.(new Error(data.message)); pump(); if (!jobs.length && !busy) onIdle();
     }
   }
 };
@@ -92,24 +92,61 @@ function transcribe(audio, opts = {}) {
     pump();
   });
 }
+const stats = { audio: 0, ms: 0 };
+function backlogSec() { return jobs.reduce((n, j) => n + j.audio.length / SR, 0) + (busy || 0); }
+function quietestCut(a) {
+  // index of the quietest 100 ms in the middle half of the clip
+  let best = a.length >> 1, lo = Infinity;
+  for (let i = Math.floor(a.length * 0.25 / F) * F; i < a.length * 0.75; i += F) {
+    let s = 0; for (let k = i; k < i + F; k++) s += a[k] * a[k];
+    if (s < lo) { lo = s; best = i; }
+  }
+  return best;
+}
 function pump() {
   updateBacklog();
   if (busy || !ready || !jobs.length) return;
-  // If live parts have piled up, join them (up to 28 s) into one pass: Whisper
+  // If live parts have piled up, join them (up to 20 s) into one pass: Whisper
   // costs about the same for 3 s or 28 s of audio, so this catches up fast.
   const group = [jobs.shift()];
   if (group[0].opts.live) {
     let len = group[0].audio.length;
-    while (jobs[0]?.opts.live && len + jobs[0].audio.length <= 28 * SR) { len += jobs[0].audio.length; group.push(jobs.shift()); }
+    while (jobs[0]?.opts.live && !jobs[0].opts.retry && len + jobs[0].audio.length <= 20 * SR) { len += jobs[0].audio.length; group.push(jobs.shift()); }
   }
   let audio = group[0].audio;
   if (group.length > 1) {
     audio = new Float32Array(group.reduce((n, j) => n + j.audio.length, 0));
     let o = 0; for (const j of group) { audio.set(j.audio, o); o += j.audio.length; }
   }
-  busy = true;
+  const secs = audio.length / SR;
+  busy = secs;
   const id = nextId++;
-  callbacks.set(id, (err, text, ms) => group.forEach((j, i) => err ? j.reject(err) : j.resolve({ text: i ? '' : text, ms, parts: group.length })));
+  const voiced = group.reduce((n, j) => n + (j.opts.voiced || 0), 0);
+  const keep = group[0].opts.live && audio.length > 8 * SR && !group[0].opts.retry ? audio.slice() : null;
+  callbacks.set(id, (err, text, ms) => {
+    stats.audio += secs; stats.ms += ms || 0;
+    // Whisper sometimes writes only part of a long window. If far too few words
+    // came back for the length of the audio, redo it as two shorter halves.
+    const words = (text || '').split(/\s+/).filter(Boolean).length;
+    if (!err && keep && words < secs * 0.7 && backlogSec() < 15) {
+      const cut = quietestCut(keep);
+      const mk = (a, v) => ({ audio: a, opts: { live: true, retry: true, voiced: v } });
+      const h1 = mk(keep.slice(0, cut), voiced * cut / keep.length), h2 = mk(keep.slice(cut), voiced * (1 - cut / keep.length));
+      const halves = [undefined, undefined];
+      const finish = () => {
+        if (halves[0] === undefined || halves[1] === undefined) return;
+        const joined = (halves[0] + ' ' + halves[1]).trim();
+        const best = joined.split(/\s+/).filter(Boolean).length > words ? joined : text;
+        group.forEach((j, i) => j.resolve({ text: i ? '' : best, ms }));
+      };
+      h1.resolve = (r) => { halves[0] = r.text || ''; finish(); };
+      h2.resolve = (r) => { halves[1] = r.text || ''; finish(); };
+      h1.reject = h2.reject = (e) => group.forEach(j => j.reject(e));
+      jobs.unshift(h1, h2);
+    } else {
+      group.forEach((j, i) => err ? j.reject(err) : j.resolve({ text: i ? '' : text, ms }));
+    }
+  });
   worker.postMessage({ type: 'run', id, audio, seconds: audio.length / SR }, [audio.buffer]);
   updateBacklog();
 }
@@ -145,7 +182,7 @@ function append(text) {
 // and the rest carries over to the next part.
 const F = SR / 10;   // 100 ms frames
 class Segmenter {
-  constructor(onSeg, { minS = 3, maxS = 18, silFrames = 5 } = {}) {
+  constructor(onSeg, { minS = 3, maxS = 12, silFrames = 5 } = {}) {
     this.onSeg = onSeg; this.minF = minS * 10; this.maxF = maxS * 10; this.silF = silFrames;
     this.frames = []; this.rms = []; this.trail = 0; this.hist = []; this.rest = new Float32Array(0); this.level = 0;
   }
@@ -236,7 +273,7 @@ async function startLive(stream, kind, label, { playback = false } = {}) {
   if (playback) src.connect(ctx.destination);   // keep hearing the captured tab
   const rs = new Resampler(ctx.sampleRate);
   const seg = new Segmenter((audio, voicedSec) => {
-    transcribe(audio, { live: true }).then(r => r.text && append(clean(r.text, voicedSec))).catch(e => { if (e.message !== 'stopped') setHint('Transcription error: ' + e.message); });
+    transcribe(audio, { live: true, voiced: voicedSec }).then(r => r.text && append(clean(r.text, voicedSec))).catch(e => { if (e.message !== 'stopped') setHint('Transcription error: ' + e.message); });
   });
   node.port.onmessage = (e) => { seg.push(rs.push(e.data)); };
   stream.getTracks().forEach(t => t.addEventListener('ended', () => { if (live?.stream === stream) stopLive(); }));
@@ -258,7 +295,7 @@ async function stopLive() {
   l.seg.end();
   l.stream.getTracks().forEach(t => t.stop());
   try { await l.ctx.close(); } catch {}
-  $('live').hidden = true; $('stop').hidden = !fileBusy;
+  $('live').hidden = true; $('stop').hidden = !fileBusy && !stopping;
   document.querySelectorAll('.src').forEach(b => b.classList.remove('on'));
 }
 
@@ -270,11 +307,17 @@ function meterLoop() {
 }
 
 function updateBacklog() {
-  const n = jobs.length + (busy ? 1 : 0);
   if (!ready) return;
-  if (n > 3) setHint(`Catching up: ${n} parts waiting. Joining them so it catches up; a smaller model is faster.`);
-  else if (live) setHint('');
+  const behind = backlogSec();
+  const rtf = stats.audio > 5 ? stats.ms / 1000 / stats.audio : 0;
+  const speed = rtf ? ` Speed: ${rtf.toFixed(2)}× real time${rtf > 0.9 ? ' (too slow for live; pick a smaller model)' : ''}.` : '';
+  if (live) setHint(behind > 12 ? `Writing ${Math.round(behind)} s behind, nothing is lost.${speed}` : speed.trim());
+  else if (behind > 0) setHint(`Finishing the last ${Math.round(behind)} s of audio…${speed}`);
 }
+function onIdle() {
+  if (!live && !fileBusy && stopping) { stopping = false; $('stop').hidden = true; $('stop').textContent = '■ Stop'; setHint('Done.'); }
+}
+let stopping = false;
 
 function updateButtons() {
   $('forget').disabled = loading;
@@ -371,9 +414,15 @@ $('file').onchange = async (ev) => {
 };
 
 $('stop').onclick = async () => {
-  fileBusy = false;
-  jobs.splice(0).forEach(j => j.reject(new Error('stopped')));
-  await stopLive(); setHint('Stopped.');
+  if (stopping || fileBusy) {           // second press: throw away what is still waiting
+    fileBusy = false; stopping = false;
+    jobs.splice(0).forEach(j => j.reject(new Error('stopped')));
+    $('stop').hidden = !busy; $('stop').textContent = '■ Stop'; setHint('Stopped.');
+    return;
+  }
+  await stopLive();                     // stop listening, but finish writing what was heard
+  if (backlogSec() > 0) { stopping = true; $('stop').hidden = false; $('stop').textContent = '✕ Discard the rest'; updateBacklog(); }
+  else setHint('Stopped.');
 };
 
 // ---------- Footer actions ----------

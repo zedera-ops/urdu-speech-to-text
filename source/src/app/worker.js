@@ -82,10 +82,10 @@ self.onmessage = async ({ data }) => {
       const out = await asr(data.audio, {
         language: 'urdu',          // always write Urdu
         task: 'transcribe',
-        return_timestamps: false,
-        // Stop runaway repeat loops ("ایسا ایسا ایسا…"), which are also what made it slow:
-        // a loop can generate hundreds of tokens for one short phrase.
-        no_repeat_ngram_size: 4,
+        // Timestamp mode is how Whisper was trained on long windows; without it,
+        // it often writes the first sentence and skips the rest.
+        return_timestamps: true,
+        // Cap the length so a rare repeat loop can't run for hundreds of tokens.
         max_new_tokens: Math.min(440, Math.ceil((data.seconds || 30) * 14) + 20),
       });
       self.postMessage({ type: 'result', id: data.id, text: (out?.text ?? '').trim(), ms: performance.now() - t0 });
