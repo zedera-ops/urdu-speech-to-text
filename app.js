@@ -31,7 +31,24 @@ function setStatus(t) { $('status').textContent = t; }
 function setHint(t) { $('hint').textContent = t || ''; }
 
 // ---------- Worker / model ----------
-const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+// The engine runs in a worker. After a GPU crash, or when switching models, the
+// worker is replaced by a fresh one: a crashed GPU device can't be reused, and a
+// fresh worker frees all GPU memory from the previous model.
+let worker = null;
+let inflight = null;     // the pass running now: { id, copy } so it can be redone
+let gpuFailures = 0, forceCpu = false;
+const GPU_ERR = /OrtRun|mapAsync|GPUBuffer|webgpu|device (was )?lost|out of memory/i;
+function freshWorker() {
+  if (worker) worker.terminate();
+  worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  worker.onmessage = onWorkerMessage;
+  // a pass that was cut off goes back to the front of the queue
+  if (inflight) {
+    const { id, copy } = inflight; inflight = null; busy = false;
+    const cb = callbacks.get(id); callbacks.delete(id);
+    if (cb && copy) jobs.unshift({ audio: copy, opts: { live: true, retry: true }, resolve: (r) => cb(null, r.text, r.ms), reject: (e) => cb(e) });
+  }
+}
 let ready = false, device = '', loading = false;
 let files = {};
 let jobs = [];           // segments waiting for transcription
@@ -40,9 +57,10 @@ const callbacks = new Map();
 
 function loadModel() {
   ready = false; loading = true; files = {};
+  freshWorker();
   const m = MODELS.find(x => x.id === modelSel.value);
   setStatus(`Preparing ${m.name} model… (first time downloads ${m.size}, then works offline)`);
-  worker.postMessage({ type: 'load', model: modelSel.value, pref: engineSel.value });
+  worker.postMessage({ type: 'load', model: modelSel.value, pref: forceCpu ? 'cpu' : engineSel.value });
   updateButtons();
 }
 
@@ -57,34 +75,58 @@ function showProgress() {
   $('bartext').textContent = `Downloading model: ${(loaded / 1e6).toFixed(0)} of ${(total / 1e6).toFixed(0)} MB (${pct.toFixed(0)}%)`;
 }
 
-worker.onmessage = ({ data }) => {
+function gpuCrashed(message) {
+  if (device !== 'webgpu' && !(loading && engineSel.value !== 'cpu' && !forceCpu)) return false;
+  if (!GPU_ERR.test(message)) return false;
+  gpuFailures++;
+  if (gpuFailures >= 2) forceCpu = true;
+  setHint(forceCpu
+    ? 'The GPU crashed again, so the app switched to the CPU. Nothing was lost. Choose a smaller model (Small or Base) to use the GPU again.'
+    : 'The GPU had a problem. Restarting the engine; nothing was lost…');
+  loadModel();
+  return true;
+}
+
+function onWorkerMessage({ data }) {
   if (data.type === 'progress') {
     if (data.total) { files[data.file] = { loaded: data.status === 'done' ? data.total : data.loaded, total: data.total }; showProgress(); }
   } else if (data.type === 'status') {
     setStatus(data.text);
+  } else if (data.type === 'notice') {
+    setTimeout(() => setHint(data.text), 50);
   } else if (data.type === 'ready') {
     ready = true; loading = false; device = data.device;
     $('bar').hidden = true;
     const m = MODELS.find(x => x.id === data.model);
-    setStatus(`Ready: ${m?.name ?? ''} model on ${device === 'webgpu' ? 'GPU' : 'CPU'}. Works offline.`);
+    passSec = data.passMs / 1000;
+    stats.audio = 0; stats.ms = 0; stats.passes = 0;
+    const eng = device === 'webgpu' ? `GPU (${data.gpuName}${data.f16 ? ', fp16' : ''})` : `CPU (${data.cpuThreads} thread${data.cpuThreads === 1 ? '' : 's'})`;
+    setStatus(`Ready: ${m?.name ?? ''} on ${eng}. Speed test: ${passSec.toFixed(1)} s per pass. Works offline.`);
+    if (passSec > 4) {
+      const better = MODELS.findIndex(x => x.id === data.model) > 2 ? 'Small' : 'Base';
+      setHint(`This model is slow on this device (${passSec.toFixed(1)} s per pass), so live text will lag by about ${Math.round(liveWindow().min + passSec * 2)} s or more. For live listening try ${better}; keep this one for audio files.`);
+    } else if (!gpuFailures) setHint('');
     try { navigator.storage?.persist?.(); } catch {}
     store.set('have:' + data.model, '1');
     updateButtons(); pump();
   } else if (data.type === 'result') {
+    if (inflight?.id === data.id) inflight = null;
     const cb = callbacks.get(data.id); callbacks.delete(data.id);
     busy = false; cb?.(null, data.text, data.ms); pump(); if (!jobs.length && !busy) onIdle();
   } else if (data.type === 'error') {
+    if (GPU_ERR.test(data.message) && gpuCrashed(data.message)) return;
     if (data.during === 'load') {
       loading = false; $('bar').hidden = true;
       const offline = !navigator.onLine ? ' You are offline, and this model has not been downloaded yet.' : '';
       setStatus('Could not load the model.' + offline + ' ' + data.message);
       updateButtons();
     } else {
+      if (inflight?.id === data.id) inflight = null;
       const cb = callbacks.get(data.id); callbacks.delete(data.id);
       busy = false; cb?.(new Error(data.message)); pump(); if (!jobs.length && !busy) onIdle();
     }
   }
-};
+}
 
 function transcribe(audio, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -92,7 +134,14 @@ function transcribe(audio, opts = {}) {
     pump();
   });
 }
-const stats = { audio: 0, ms: 0 };
+const stats = { audio: 0, ms: 0, passes: 0 };
+let passSec = 1;
+// Every Whisper pass costs about the same whatever the clip length (it pads to 30 s),
+// so slower devices get longer live chunks: fewer passes, and it keeps up.
+function liveWindow() {
+  const min = Math.min(20, Math.max(3, Math.ceil(passSec * 1.3)));
+  return { min, max: Math.min(28, Math.max(12, min * 2)) };
+}
 function backlogSec() { return jobs.reduce((n, j) => n + j.audio.length / SR, 0) + (busy || 0); }
 function quietestCut(a) {
   // index of the quietest 100 ms in the middle half of the clip
@@ -111,7 +160,7 @@ function pump() {
   const group = [jobs.shift()];
   if (group[0].opts.live) {
     let len = group[0].audio.length;
-    while (jobs[0]?.opts.live && !jobs[0].opts.retry && len + jobs[0].audio.length <= 20 * SR) { len += jobs[0].audio.length; group.push(jobs.shift()); }
+    while (jobs[0]?.opts.live && !jobs[0].opts.retry && len + jobs[0].audio.length <= 28 * SR) { len += jobs[0].audio.length; group.push(jobs.shift()); }
   }
   let audio = group[0].audio;
   if (group.length > 1) {
@@ -124,7 +173,7 @@ function pump() {
   const voiced = group.reduce((n, j) => n + (j.opts.voiced || 0), 0);
   const keep = group[0].opts.live && audio.length > 8 * SR && !group[0].opts.retry ? audio.slice() : null;
   callbacks.set(id, (err, text, ms) => {
-    stats.audio += secs; stats.ms += ms || 0;
+    stats.audio += secs; stats.ms += ms || 0; stats.passes++;
     // Whisper sometimes writes only part of a long window. If far too few words
     // came back for the length of the audio, redo it as two shorter halves.
     const words = (text || '').split(/\s+/).filter(Boolean).length;
@@ -147,12 +196,13 @@ function pump() {
       group.forEach((j, i) => err ? j.reject(err) : j.resolve({ text: i ? '' : text, ms }));
     }
   });
+  inflight = { id, copy: audio.slice() };
   worker.postMessage({ type: 'run', id, audio, seconds: audio.length / SR }, [audio.buffer]);
   updateBacklog();
 }
 
-modelSel.onchange = () => { store.set('model', modelSel.value); loadModel(); };
-engineSel.onchange = () => { store.set('engine', engineSel.value); loadModel(); };
+modelSel.onchange = () => { store.set('model', modelSel.value); gpuFailures = 0; forceCpu = false; loadModel(); };
+engineSel.onchange = () => { store.set('engine', engineSel.value); gpuFailures = 0; forceCpu = false; loadModel(); };
 
 // ---------- Text output ----------
 const JUNK = new Set(['شکریہ', 'شکریہ۔', 'شکریہ!', 'thank you', 'thank you.', 'thanks for watching!', '...', '…']);
@@ -272,9 +322,10 @@ async function startLive(stream, kind, label, { playback = false } = {}) {
   src.connect(node); node.connect(mute); mute.connect(ctx.destination);
   if (playback) src.connect(ctx.destination);   // keep hearing the captured tab
   const rs = new Resampler(ctx.sampleRate);
+  const w = liveWindow();
   const seg = new Segmenter((audio, voicedSec) => {
     transcribe(audio, { live: true, voiced: voicedSec }).then(r => r.text && append(clean(r.text, voicedSec))).catch(e => { if (e.message !== 'stopped') setHint('Transcription error: ' + e.message); });
-  });
+  }, { minS: w.min, maxS: w.max });
   node.port.onmessage = (e) => { seg.push(rs.push(e.data)); };
   stream.getTracks().forEach(t => t.addEventListener('ended', () => { if (live?.stream === stream) stopLive(); }));
   live = { ctx, stream, kind, seg, label };
@@ -310,7 +361,8 @@ function updateBacklog() {
   if (!ready) return;
   const behind = backlogSec();
   const rtf = stats.audio > 5 ? stats.ms / 1000 / stats.audio : 0;
-  const speed = rtf ? ` Speed: ${rtf.toFixed(2)}× real time${rtf > 0.9 ? ' (too slow for live; pick a smaller model)' : ''}.` : '';
+  const per = stats.passes ? stats.ms / 1000 / stats.passes : 0;
+  const speed = rtf ? ` Speed: ${rtf.toFixed(2)}× real time, ${per.toFixed(1)} s per pass${rtf > 1 ? ' (too slow for live on this device; pick a smaller model)' : ''}.` : '';
   if (live) setHint(behind > 12 ? `Writing ${Math.round(behind)} s behind, nothing is lost.${speed}` : speed.trim());
   else if (behind > 0) setHint(`Finishing the last ${Math.round(behind)} s of audio…${speed}`);
 }
