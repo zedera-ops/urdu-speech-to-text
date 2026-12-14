@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "Urdu Speech to Text (Offline)",
+  "short_name": "Urdu STT",
+  "version": "1.0.0",
+  "description": "Turns audio from any tab, your microphone or your screen into Urdu text. Runs fully on your computer with Whisper; no paid service.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Transcribe this tab to Urdu",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "activeTab",
+    "tabCapture",
+    "storage",
+    "unlimitedStorage"
+  ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+U"
+      },
+      "description": "Transcribe the current tab"
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
+  "cross_origin_embedder_policy": {
+    "value": "require-corp"
+  },
+  "cross_origin_opener_policy": {
+    "value": "same-origin"
+  },
+  "minimum_chrome_version": "116"
+}

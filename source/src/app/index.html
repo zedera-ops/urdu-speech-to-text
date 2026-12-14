@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Urdu Speech to Text</title>
+<meta name="theme-color" content="#0d3b3a">
+<link rel="icon" href="icons/icon-48.png">
+<link rel="stylesheet" href="styles.css">
+<!--PWA-HEAD-->
+</head>
+<body>
+<header>
+  <div class="brand">
+    <img src="icons/icon-48.png" alt="" width="36" height="36">
+    <div>
+      <h1>Urdu Speech to Text <span lang="ur" dir="rtl">اردو آواز سے متن</span></h1>
+      <p id="status" role="status">Starting…</p>
+    </div>
+  </div>
+  <div class="model">
+    <label for="model">Model</label>
+    <select id="model"></select>
+    <select id="engine" aria-label="Engine" title="Engine">
+      <option value="auto">Auto (GPU if available)</option>
+      <option value="cpu">CPU only</option>
+    </select>
+    <button id="dl" hidden>Download for offline</button>
+  </div>
+</header>
+
+<div id="bar" class="bar" hidden><div id="barfill"></div><span id="bartext"></span></div>
+
+<section class="sources">
+  <button id="mic" class="src"><span class="ico">●</span> Microphone</button>
+  <button id="tab" class="src ext-only"><span class="ico">▶</span> This tab's audio</button>
+  <button id="screen" class="src desk-only"><span class="ico">▣</span> Screen / system audio</button>
+  <label class="src file" for="file"><span class="ico">⇪</span> Audio file</label>
+  <input id="file" type="file" accept="audio/*,video/*,.mp3,.m4a,.wav,.ogg,.opus,.aac,.webm,.mp4" hidden>
+  <button id="stop" class="stop" hidden>■ Stop</button>
+</section>
+
+<div id="live" class="live" hidden>
+  <span id="dot" class="dot"></span><span id="livetext"></span>
+  <span class="meter"><span id="level"></span></span>
+</div>
+<p id="hint" class="hint"></p>
+
+<main>
+  <textarea id="out" dir="rtl" lang="ur" spellcheck="false" placeholder="یہاں اردو متن آئے گا"></textarea>
+</main>
+
+<footer>
+  <button id="copy">Copy</button>
+  <button id="save">Save .txt</button>
+  <button id="clear">Clear</button>
+  <span class="grow"></span>
+  <button id="forget" class="link">Delete downloaded models</button>
+</footer>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

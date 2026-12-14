@@ -1,0 +1,41 @@
+// App-shell cache so the app opens with no internet. Model weights are cached
+// separately by the speech engine (Cache Storage "transformers-cache").
+const CACHE = 'urdu-stt-__VERSION__';
+const ASSETS = __ASSETS__;
+
+self.addEventListener('install', (e) => {
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+});
+self.addEventListener('activate', (e) => {
+  e.waitUntil((async () => {
+    for (const k of await caches.keys()) if (k.startsWith('urdu-stt-') && k !== CACHE) await caches.delete(k);
+    await self.clients.claim();
+  })());
+});
+
+function isolate(res) {
+  if (!res || res.status === 0 || res.type === 'opaque') return res;
+  const h = new Headers(res.headers);
+  h.set('Cross-Origin-Embedder-Policy', 'require-corp');
+  h.set('Cross-Origin-Opener-Policy', 'same-origin');
+  h.set('Cross-Origin-Resource-Policy', 'same-origin');
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+}
+
+self.addEventListener('fetch', (e) => {
+  const req = e.request;
+  if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return; // models etc: untouched
+  e.respondWith((async () => {
+    const cache = await caches.open(CACHE);
+    const hit = await cache.match(req, { ignoreSearch: true });
+    if (hit) return isolate(hit);
+    try {
+      const res = await fetch(req);
+      if (res.ok) cache.put(req, res.clone());
+      return isolate(res);
+    } catch {
+      if (req.mode === 'navigate') { const idx = await cache.match('./index.html'); if (idx) return isolate(idx); }
+      return Response.error();
+    }
+  })());
+});
