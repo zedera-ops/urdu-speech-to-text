@@ -72,3 +72,4 @@ body:not(.is-desk) .desk-only { display: none; }
 .src.online.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .interim { margin: 0; padding: 6px 14px; border-radius: 10px; background: var(--panel); border: 1px dashed var(--line); color: var(--muted);
   font-family: "Noto Nastaliq Urdu Local", "Noto Nastaliq Urdu", "Jameel Noori Nastaleeq", "Urdu Typesetting", serif; font-size: 19px; line-height: 2.1; min-height: 2.6em; }
+.install { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 700; }

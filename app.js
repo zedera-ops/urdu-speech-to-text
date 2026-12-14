@@ -705,6 +705,33 @@ $('forget').onclick = async () => {
   MODELS.forEach(m => store.set('have:' + m.id, ''));
 };
 
+// ---------- Install as an app (web app only) ----------
+{
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const inApp = /FBAN|FBAV|Instagram|WhatsApp|Line\/|wv\)/i.test(navigator.userAgent);
+  const btn = $('install');
+  let deferred = null;
+  const howTo = () => ios
+    ? 'To install on iPhone/iPad: open this page in Safari, tap the Share button (square with an arrow), then "Add to Home Screen".'
+    : inApp
+      ? 'This page is open inside another app. Open it in Chrome (menu ⋮ › "Open in Chrome"), then tap Install app.'
+      : 'To install: open Chrome\'s menu ⋮ and choose "Install app" or "Add to Home screen". On a computer, use the install icon at the right of the address bar.';
+  if (!IS_EXT && !standalone) {
+    window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferred = e; btn.hidden = false; });
+    // No automatic prompt (iPhone, in-app browsers, some phones): still show the button, with instructions.
+    setTimeout(() => { if (!deferred) btn.hidden = false; }, ios || inApp ? 0 : 3000);
+    btn.onclick = async () => {
+      if (!deferred) { setHint(howTo()); return; }
+      deferred.prompt();
+      const { outcome } = await deferred.userChoice.catch(() => ({}));
+      deferred = null;
+      if (outcome === 'accepted') btn.hidden = true;
+    };
+    window.addEventListener('appinstalled', () => { btn.hidden = true; setHint('Installed. Open "Urdu STT" from your home screen or app list.'); });
+  }
+}
+
 // ---------- Start ----------
 window.addEventListener('online', () => { if (!ready && !loading && store.get('have:' + modelSel.value, '')) loadModel(); });
 if (isGoogle()) { showGoogleStatus(); updateButtons(); }

@@ -1,6 +1,6 @@
 // App-shell cache so the app opens with no internet. Model weights are cached
 // separately by the speech engine (Cache Storage "transformers-cache").
-const CACHE = 'urdu-stt-1.6.0-9453ab1c';
+const CACHE = 'urdu-stt-1.6.1-ddc13a24';
 const ASSETS = [
  "./",
  "./app.js",

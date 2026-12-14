@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 cd "$(dirname "$0")"
-VER=1.6.0
+VER=1.6.1
 rm -rf dist && mkdir -p dist
 NM=node_modules
 for T in extension web; do
