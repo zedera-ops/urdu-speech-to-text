@@ -95,10 +95,22 @@ function transcribe(audio, opts = {}) {
 function pump() {
   updateBacklog();
   if (busy || !ready || !jobs.length) return;
-  const j = jobs.shift(); busy = true;
+  // If live parts have piled up, join them (up to 28 s) into one pass: Whisper
+  // costs about the same for 3 s or 28 s of audio, so this catches up fast.
+  const group = [jobs.shift()];
+  if (group[0].opts.live) {
+    let len = group[0].audio.length;
+    while (jobs[0]?.opts.live && len + jobs[0].audio.length <= 28 * SR) { len += jobs[0].audio.length; group.push(jobs.shift()); }
+  }
+  let audio = group[0].audio;
+  if (group.length > 1) {
+    audio = new Float32Array(group.reduce((n, j) => n + j.audio.length, 0));
+    let o = 0; for (const j of group) { audio.set(j.audio, o); o += j.audio.length; }
+  }
+  busy = true;
   const id = nextId++;
-  callbacks.set(id, (err, text, ms) => err ? j.reject(err) : j.resolve({ text, ms }));
-  worker.postMessage({ type: 'run', id, audio: j.audio, long: !!j.opts.long }, [j.audio.buffer]);
+  callbacks.set(id, (err, text, ms) => group.forEach((j, i) => err ? j.reject(err) : j.resolve({ text: i ? '' : text, ms, parts: group.length })));
+  worker.postMessage({ type: 'run', id, audio, seconds: audio.length / SR }, [audio.buffer]);
   updateBacklog();
 }
 
@@ -116,58 +128,77 @@ function clean(text, voicedSec) {
   if (/(subscribe|سبسکرائب)/i.test(t) && voicedSec < 3) return '';
   return t;
 }
-let lastAppend = 0;
+let lastAppend = 0, lastText = '';
 function append(text) {
-  if (!text) return;
+  if (!text || text === lastText) return;   // drop an exact echo of the previous part
+  lastText = text;
   const nearBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 60;
-  const now = Date.now();
-  let sep = '';
-  if (out.value) sep = (now - lastAppend > 6000) ? '\n' : ' ';
-  lastAppend = now;
-  out.value += sep + text;
+  lastAppend = Date.now();
+  out.value += (out.value && !out.value.endsWith('\n') ? ' ' : '') + text;
   store.set('transcript', out.value);
   if (nearBottom) out.scrollTop = out.scrollHeight;
 }
 
-// ---------- Live segmentation (speech activity based) ----------
-// Cuts audio into sentences at natural pauses so Whisper sees whole phrases.
+// ---------- Live segmentation ----------
+// Cuts audio at natural pauses so Whisper sees whole phrases. No audio is thrown
+// away unless it is truly silent: long speech is split at its quietest moment
+// and the rest carries over to the next part.
+const F = SR / 10;   // 100 ms frames
 class Segmenter {
-  constructor(onSeg, { minS = 2.5, maxS = 9, silFrames = 6 } = {}) {
+  constructor(onSeg, { minS = 3, maxS = 18, silFrames = 5 } = {}) {
     this.onSeg = onSeg; this.minF = minS * 10; this.maxF = maxS * 10; this.silF = silFrames;
-    this.frames = []; this.voiced = 0; this.trail = 0; this.floor = 0.01; this.rest = new Float32Array(0);
+    this.frames = []; this.rms = []; this.trail = 0; this.hist = []; this.rest = new Float32Array(0); this.level = 0;
   }
   push(x) {
     let a = x;
     if (this.rest.length) { a = new Float32Array(this.rest.length + x.length); a.set(this.rest); a.set(x, this.rest.length); }
-    const F = SR / 10; let i = 0;
+    let i = 0;
     for (; i + F <= a.length; i += F) this.frame(a.slice(i, i + F));
     this.rest = a.slice(i);
+  }
+  threshold() {
+    // Background level = quiet end of the last 10 s; capped so steady speech or music never counts as "silence".
+    const h = [...this.hist].sort((p, q) => p - q);
+    const floor = h.length ? h[Math.floor(h.length * 0.1)] : 0.005;
+    return Math.min(0.02, Math.max(0.003, floor * 2));
   }
   frame(f) {
     let s = 0; for (let i = 0; i < f.length; i++) s += f[i] * f[i];
     const rms = Math.sqrt(s / f.length);
     this.level = rms;
-    this.floor = rms < this.floor ? rms * 0.5 + this.floor * 0.5 : this.floor * 0.997 + rms * 0.003;
-    const thr = Math.max(0.004, this.floor * 2.5);
-    const speech = rms > thr;
-    if (!this.voiced && !speech) {          // keep only a little lead-in silence
-      this.frames.push(f); if (this.frames.length > 3) this.frames.shift(); return;
-    }
-    this.frames.push(f);
-    if (speech) { this.voiced++; this.trail = 0; } else this.trail++;
+    this.hist.push(rms); if (this.hist.length > 100) this.hist.shift();
+    const speech = rms > this.threshold();
+    if (!this.frames.length || (!this.hasSpeech() && !speech)) {
+      // keep only a short lead-in before speech starts
+      this.frames.push(f); this.rms.push(rms);
+      if (this.frames.length > 3) { this.frames.shift(); this.rms.shift(); }
+      if (!speech) return;
+    } else { this.frames.push(f); this.rms.push(rms); }
+    this.trail = speech ? 0 : this.trail + 1;
     const n = this.frames.length;
-    if ((n >= this.minF && this.trail >= this.silF) || n >= this.maxF) this.flush();
-  }
-  flush() {
-    const n = this.frames.length;
-    if (this.voiced >= 3 && n) {
-      const a = new Float32Array(n * (SR / 10));
-      this.frames.forEach((f, i) => a.set(f, i * (SR / 10)));
-      this.onSeg(a, this.voiced / 10);
+    if (n >= this.minF && this.trail >= this.silF) this.emit(n);
+    else if (n >= this.maxF) {
+      // cut at the quietest 100 ms in the last 4 s, carry the remainder over
+      let k = n - 1, lo = Infinity;
+      for (let j = n - 1; j >= Math.max(this.minF, n - 40); j--) if (this.rms[j] < lo) { lo = this.rms[j]; k = j; }
+      this.emit(k + 1);
     }
-    this.frames = []; this.voiced = 0; this.trail = 0;
   }
-  end() { if (this.rest.length) { const p = new Float32Array(SR / 10); p.set(this.rest); this.rest = new Float32Array(0); this.frame(p); } this.flush(); }
+  hasSpeech() { const t = this.threshold(); return this.rms.some(r => r > t); }
+  emit(k) {
+    const fr = this.frames.splice(0, k), rm = this.rms.splice(0, k);
+    this.trail = 0;
+    const t = this.threshold();
+    const voiced = rm.filter(r => r > t).length / 10;
+    if (Math.max(...rm) < 0.004 || voiced < 0.2) return;   // silence only
+    const a = new Float32Array(fr.length * F);
+    fr.forEach((x, i) => a.set(x, i * F));
+    this.onSeg(a, voiced);
+  }
+  end() {
+    if (this.rest.length) { const p = new Float32Array(F); p.set(this.rest); this.rest = new Float32Array(0); this.frames.push(p); this.rms.push(0); }
+    if (this.frames.length) this.emit(this.frames.length);
+  }
 }
 
 // Down-sample any rate to 16 kHz (box filter, good enough for speech).
@@ -205,11 +236,13 @@ async function startLive(stream, kind, label, { playback = false } = {}) {
   if (playback) src.connect(ctx.destination);   // keep hearing the captured tab
   const rs = new Resampler(ctx.sampleRate);
   const seg = new Segmenter((audio, voicedSec) => {
-    transcribe(audio).then(r => append(clean(r.text, voicedSec))).catch(e => setHint('Transcription error: ' + e.message));
+    transcribe(audio, { live: true }).then(r => r.text && append(clean(r.text, voicedSec))).catch(e => { if (e.message !== 'stopped') setHint('Transcription error: ' + e.message); });
   });
   node.port.onmessage = (e) => { seg.push(rs.push(e.data)); };
   stream.getTracks().forEach(t => t.addEventListener('ended', () => { if (live?.stream === stream) stopLive(); }));
   live = { ctx, stream, kind, seg, label };
+  if (out.value && !out.value.endsWith('\n')) { out.value += '\n'; store.set('transcript', out.value); }
+  lastText = '';
   if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
   $('live').hidden = false; $('livetext').textContent = 'Listening: ' + label;
   $('stop').hidden = false;
@@ -239,7 +272,7 @@ function meterLoop() {
 function updateBacklog() {
   const n = jobs.length + (busy ? 1 : 0);
   if (!ready) return;
-  if (n > 2) setHint(`Catching up: ${n} parts waiting. A smaller model or the GPU engine is faster.`);
+  if (n > 3) setHint(`Catching up: ${n} parts waiting. Joining them so it catches up; a smaller model is faster.`);
   else if (live) setHint('');
 }
 
@@ -316,7 +349,7 @@ $('file').onchange = async (ev) => {
     const s = off.createBufferSource(); s.buffer = decoded; s.connect(off.destination); s.start();
     const audio = (await off.startRendering()).getChannelData(0);
     const parts = [];
-    const seg = new Segmenter((a, v) => parts.push([a, v]), { minS: 8, maxS: 28, silFrames: 3 });
+    const seg = new Segmenter((a, v) => parts.push([a, v]), { minS: 10, maxS: 28, silFrames: 4 });
     seg.push(audio); seg.end();
     if (!parts.length) { setHint('No speech found in that file.'); return; }
     if (!ready && !loading) loadModel();

@@ -83,7 +83,10 @@ self.onmessage = async ({ data }) => {
         language: 'urdu',          // always write Urdu
         task: 'transcribe',
         return_timestamps: false,
-        ...(data.long ? { chunk_length_s: 30, stride_length_s: 5 } : {}),
+        // Stop runaway repeat loops ("ایسا ایسا ایسا…"), which are also what made it slow:
+        // a loop can generate hundreds of tokens for one short phrase.
+        no_repeat_ngram_size: 4,
+        max_new_tokens: Math.min(440, Math.ceil((data.seconds || 30) * 14) + 20),
       });
       self.postMessage({ type: 'result', id: data.id, text: (out?.text ?? '').trim(), ms: performance.now() - t0 });
     }
