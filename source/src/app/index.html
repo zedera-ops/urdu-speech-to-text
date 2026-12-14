@@ -33,6 +33,7 @@
 
 <section class="sources">
   <button id="mic" class="src"><span class="ico">●</span> Microphone</button>
+  <button id="online" class="src online" hidden title="Uses Google's speech service built into Chrome. Microphone only, needs internet."><span class="ico">☁</span> Online mic (Google)</button>
   <button id="tab" class="src ext-only"><span class="ico">▶</span> This tab's audio</button>
   <button id="screen" class="src desk-only"><span class="ico">▣</span> Screen / system audio</button>
   <label class="src file" for="file"><span class="ico">⇪</span> Audio file</label>
@@ -47,6 +48,7 @@
 </div>
 <p id="hint" class="hint"></p>
 
+<p id="interim" class="interim" dir="rtl" lang="ur" hidden></p>
 <main>
   <textarea id="out" dir="rtl" lang="ur" spellcheck="false" placeholder="یہاں اردو متن آئے گا"></textarea>
 </main>

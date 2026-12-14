@@ -322,6 +322,7 @@ class Resampler {
 let live = null;   // { ctx, stream, kind, seg, ... }
 
 async function startLive(stream, kind, label, { playback = false } = {}) {
+  stopOnline();
   await stopLive();
   const ctx = new AudioContext();
   await ctx.audioWorklet.addModule(new URL('./recorder-worklet.js', import.meta.url));
@@ -484,6 +485,7 @@ $('file').onchange = async (ev) => {
 };
 
 $('stop').onclick = async () => {
+  if (online) { stopOnline(); setHint('Stopped.'); return; }
   if (stopping || fileBusy) {           // second press: throw away what is still waiting
     fileBusy = false; stopping = false;
     jobs.splice(0).forEach(j => j.reject(new Error('stopped')));
@@ -575,6 +577,76 @@ $('improve').onclick = async () => {
     if (improving === job) { w.terminate(); improving = null; $('bar').hidden = true; $('improve').hidden = true; offerImprove(); }
   }
 };
+
+// ---------- Online mode: Chrome's built-in speech recognition (Google) ----------
+// Free and fast, but microphone only and it sends audio to Google, so it needs internet.
+const SR_API = window.SpeechRecognition || window.webkitSpeechRecognition;
+let online = null;
+$('online').hidden = !SR_API;
+
+function stopOnline() {
+  if (!online) return;
+  const o = online; online = null;
+  try { o.rec.abort(); } catch {}
+  $('interim').hidden = true; $('interim').textContent = '';
+  $('online').classList.remove('on');
+  $('live').hidden = true;
+  if (!live && !fileBusy && !stopping) $('stop').hidden = true;
+}
+
+function startOnline() {
+  if (!navigator.onLine) { setHint('Online mode needs internet. Use "Microphone" for offline transcription.'); return; }
+  const rec = new SR_API();
+  rec.lang = 'ur-PK';
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.maxAlternatives = 1;
+  const o = online = { rec, fails: 0, t: Date.now() };
+  rec.onresult = (e) => {
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) append(clean(r[0].transcript, 99));
+      else interim += r[0].transcript;
+    }
+    o.fails = 0;
+    $('interim').textContent = interim; $('interim').hidden = !interim;
+  };
+  rec.onerror = (e) => {
+    if (online !== o) return;
+    const msg = {
+      'not-allowed': 'Microphone or speech service blocked. Allow the microphone for this page and try again.',
+      'service-not-allowed': 'Chrome\'s speech service is not available here. Use "Microphone" (offline) instead.',
+      'network': 'Online mode lost its internet connection. Use "Microphone" for offline transcription.',
+      'language-not-supported': 'This browser\'s online speech service does not support Urdu. Use "Microphone" (offline).',
+      'audio-capture': 'No microphone found.',
+    }[e.error];
+    if (msg) { setHint(msg); stopOnline(); }
+  };
+  // Chrome stops after a pause or about a minute: restart until the person presses Stop.
+  rec.onend = () => {
+    if (online !== o) return;
+    // only count quick failures (ended within 1.5 s); normal pauses just restart
+    if (Date.now() - o.t < 1500) o.fails++; else o.fails = 0;
+    if (o.fails > 5) { setHint('Online mode keeps stopping. Check your internet, or use "Microphone" (offline).'); stopOnline(); return; }
+    setTimeout(() => { if (online === o) try { o.t = Date.now(); rec.start(); } catch { stopOnline(); } }, 250);
+  };
+  try { rec.start(); } catch (e) { setHint('Could not start online mode: ' + e.message); online = null; return; }
+  if (out.value && !out.value.endsWith('\n')) { out.value += '\n'; store.set('transcript', out.value); }
+  lastText = '';
+  $('online').classList.add('on');
+  $('live').hidden = false; $('livetext').textContent = 'Listening online (Google, microphone only)';
+  $('level').style.width = '0';
+  $('stop').hidden = false;
+  setHint('Online mode: microphone only, needs internet, audio goes to Google. Grey text is the draft; it turns final in the box below.');
+}
+
+$('online').onclick = async () => {
+  if (online) { stopOnline(); return; }
+  cancelImprove(); await stopLive();
+  startOnline();
+};
+window.addEventListener('offline', () => { if (online) { setHint('Internet lost: online mode stopped. Use "Microphone" for offline transcription.'); stopOnline(); } });
 
 // ---------- Footer actions ----------
 $('copy').onclick = async () => {

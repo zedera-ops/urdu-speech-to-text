@@ -70,6 +70,9 @@ The status line shows which one it uses. Each model downloads once. **Delete dow
 
 ## Good to know
 
+- **Online mic (Google)** is optional. It uses the speech service built into Chrome: it's fast and free, but it works with the **microphone only**, needs internet, and sends your audio to Google. Everything else in the app stays offline.
+- **Improve with Large v3 Turbo** appears after you stop a live session. It rewrites that recording with the most accurate model in the background (on a laptop GPU this takes a few times the length of the audio).
+
 - Text is always written in Urdu script. If the speaker uses English or another language, Whisper usually still writes Urdu (often translated or transliterated), but the result is less reliable than for Urdu speech.
 - Live text appears in short bursts, a phrase at a time after each pause, not word by word.
 - Clear audio gives the best results. Heavy background music or noise lowers accuracy.

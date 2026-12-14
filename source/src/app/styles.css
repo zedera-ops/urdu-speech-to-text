@@ -68,3 +68,7 @@ footer { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 body:not(.is-ext) .ext-only { display: none; }
 body:not(.is-desk) .desk-only { display: none; }
 @media (prefers-reduced-motion: reduce) { .dot { animation: none; } #barfill { transition: none; } }
+.src.online { background: var(--panel); color: var(--ink); border: 2px solid var(--brand); }
+.src.online.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.interim { margin: 0; padding: 6px 14px; border-radius: 10px; background: var(--panel); border: 1px dashed var(--line); color: var(--muted);
+  font-family: "Noto Nastaliq Urdu Local", "Noto Nastaliq Urdu", "Jameel Noori Nastaleeq", "Urdu Typesetting", serif; font-size: 19px; line-height: 2.1; min-height: 2.6em; }
