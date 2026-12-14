@@ -206,8 +206,17 @@ engineSel.onchange = () => { store.set('engine', engineSel.value); gpuFailures =
 
 // ---------- Text output ----------
 const JUNK = new Set(['شکریہ', 'شکریہ۔', 'شکریہ!', 'thank you', 'thank you.', 'thanks for watching!', '...', '…']);
+// Common misspellings the smaller Whisper models make in Urdu. Only whole words
+// that are not themselves valid Urdu are listed, so a correct word is never changed.
+const FIX = {
+  'جمین': 'زمین', 'آسوان': 'آسمان', 'جندگی': 'زندگی', 'زندگے': 'زندگی',
+  'تماری': 'تمہاری', 'تمارے': 'تمہارے', 'تمارا': 'تمہارا', 'تمیں': 'تمہیں',
+  'پریزگاری': 'پرہیزگاری', 'پریزگار': 'پرہیزگار', 'تقوہ': 'تقویٰ',
+};
+const FIX_RE = new RegExp(`(^|[\\s،۔؟!])(${Object.keys(FIX).join('|')})(?=$|[\\s،۔؟!])`, 'gu');
 function clean(text, voicedSec) {
   let t = (text || '').replace(/\s+/g, ' ').trim();
+  t = t.replace(FIX_RE, (m, pre, w) => pre + FIX[w]);
   t = t.replace(/(\S+)(?:\s+\1){3,}/gu, '$1');               // "و و و و و" loops
   t = t.replace(/(.{6,}?)(?:\s*\1){2,}/gu, '$1');            // repeated phrases
   if (/^[\s\p{P}\p{S}]*$/u.test(t)) return '';

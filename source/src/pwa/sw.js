@@ -28,12 +28,15 @@ self.addEventListener('fetch', (e) => {
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
     const hit = await cache.match(req, { ignoreSearch: true });
-    if (hit) return isolate(hit);
+    // Big library files: cache first. App files: network first, so updates show
+    // up on the next load; the cache is the offline fallback.
+    if (hit && (/\/(lib|fonts|icons)\//.test(req.url) || !navigator.onLine)) return isolate(hit);
     try {
       const res = await fetch(req);
       if (res.ok) cache.put(req, res.clone());
       return isolate(res);
     } catch {
+      if (hit) return isolate(hit);
       if (req.mode === 'navigate') { const idx = await cache.match('./index.html'); if (idx) return isolate(idx); }
       return Response.error();
     }
