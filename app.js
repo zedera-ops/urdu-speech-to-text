@@ -68,7 +68,7 @@ function showProgress() {
   let loaded = 0, total = 0;
   for (const f of Object.values(files)) { loaded += f.loaded; total += f.total; }
   const bar = $('bar');
-  if (!total) { bar.hidden = true; return; }
+  if (!total) { if (!improving) bar.hidden = true; return; }
   bar.hidden = false;
   const pct = Math.min(100, loaded / total * 100);
   $('barfill').style.width = pct.toFixed(1) + '%';
@@ -96,7 +96,7 @@ function onWorkerMessage({ data }) {
     setTimeout(() => setHint(data.text), 50);
   } else if (data.type === 'ready') {
     ready = true; loading = false; device = data.device;
-    $('bar').hidden = true;
+    if (!improving) $('bar').hidden = true;
     const m = MODELS.find(x => x.id === data.model);
     passSec = data.passMs / 1000;
     stats.audio = 0; stats.ms = 0; stats.passes = 0;
@@ -116,7 +116,7 @@ function onWorkerMessage({ data }) {
   } else if (data.type === 'error') {
     if (GPU_ERR.test(data.message) && gpuCrashed(data.message)) return;
     if (data.during === 'load') {
-      loading = false; $('bar').hidden = true;
+      loading = false; if (!improving) $('bar').hidden = true;
       const offline = !navigator.onLine ? ' You are offline, and this model has not been downloaded yet.' : '';
       setStatus('Could not load the model.' + offline + ' ' + data.message);
       updateButtons();
@@ -335,10 +335,17 @@ async function startLive(stream, kind, label, { playback = false } = {}) {
   const seg = new Segmenter((audio, voicedSec) => {
     transcribe(audio, { live: true, voiced: voicedSec }).then(r => r.text && append(clean(r.text, voicedSec))).catch(e => { if (e.message !== 'stopped') setHint('Transcription error: ' + e.message); });
   }, { minS: w.min, maxS: w.max });
-  node.port.onmessage = (e) => { seg.push(rs.push(e.data)); };
+  const rec = { chunks: [], samples: 0 };
+  node.port.onmessage = (e) => {
+    const x = rs.push(e.data);
+    seg.push(x);
+    if (rec.samples < MAX_REC) { rec.chunks.push(x); rec.samples += x.length; }   // kept for "Improve"
+  };
   stream.getTracks().forEach(t => t.addEventListener('ended', () => { if (live?.stream === stream) stopLive(); }));
-  live = { ctx, stream, kind, seg, label };
+  cancelImprove();
   if (out.value && !out.value.endsWith('\n')) { out.value += '\n'; store.set('transcript', out.value); }
+  live = { ctx, stream, kind, seg, label, rec, start: out.value.length };
+  lastRec = null; $('improve').hidden = true;
   lastText = '';
   if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
   $('live').hidden = false; $('livetext').textContent = 'Listening: ' + label;
@@ -354,6 +361,7 @@ async function stopLive() {
   const l = live; live = null;
   l.seg.end();
   l.stream.getTracks().forEach(t => t.stop());
+  if (l.rec.samples > 3 * SR) { lastRec = { ...l.rec, start: l.start, prefix: out.value.slice(0, l.start) }; }
   try { await l.ctx.close(); } catch {}
   $('live').hidden = true; $('stop').hidden = !fileBusy && !stopping;
   document.querySelectorAll('.src').forEach(b => b.classList.remove('on'));
@@ -377,6 +385,7 @@ function updateBacklog() {
 }
 function onIdle() {
   if (!live && !fileBusy && stopping) { stopping = false; $('stop').hidden = true; $('stop').textContent = '■ Stop'; setHint('Done.'); }
+  offerImprove();
 }
 let stopping = false;
 
@@ -483,7 +492,88 @@ $('stop').onclick = async () => {
   }
   await stopLive();                     // stop listening, but finish writing what was heard
   if (backlogSec() > 0) { stopping = true; $('stop').hidden = false; $('stop').textContent = '✕ Discard the rest'; updateBacklog(); }
-  else setHint('Stopped.');
+  else { setHint('Stopped.'); offerImprove(); }
+};
+
+// ---------- Improve: rewrite the last live recording with Large v3 Turbo ----------
+const TURBO = 'onnx-community/whisper-large-v3-turbo';
+const MAX_REC = 90 * 60 * SR;   // keep up to 90 minutes of audio
+let lastRec = null, improving = null;
+
+function offerImprove() {
+  const b = $('improve');
+  if (!lastRec || live || busy || jobs.length || improving || modelSel.value === TURBO) { if (!improving) b.hidden = true; return; }
+  const mins = lastRec.samples / SR / 60;
+  b.textContent = `✦ Improve with Large v3 Turbo (${mins < 1 ? Math.round(mins * 60) + ' s' : mins.toFixed(1) + ' min'} of audio)`;
+  b.hidden = false;
+}
+
+function cancelImprove() {
+  if (!improving) return;
+  improving.worker.terminate(); improving = null;
+  $('bar').hidden = true; $('improve').textContent = '✦ Improve with Large v3 Turbo'; $('improve').hidden = true;
+}
+
+$('improve').onclick = async () => {
+  if (improving) { cancelImprove(); setHint('Improvement cancelled. The live text is unchanged.'); offerImprove(); return; }
+  const recd = lastRec; if (!recd) return;
+  const audio = new Float32Array(recd.samples);
+  let o = 0; for (const c of recd.chunks) { audio.set(c, o); o += c.length; }
+  const parts = [];
+  const sg = new Segmenter((a) => parts.push(a), { minS: 10, maxS: 28, silFrames: 4 });
+  sg.push(audio); sg.end();
+  if (!parts.length) { setHint('No speech found in the recording.'); return; }
+
+  // Free the GPU for the big model: unload the live model (it reloads when you next start listening).
+  if (worker) { worker.terminate(); worker = null; ready = false; updateButtons(); setStatus('Live model unloaded while improving. It reloads when you start listening again.'); }
+  const w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  const job = improving = { worker: w };
+  $('improve').textContent = '✕ Cancel improving';
+  const bar = (pct, text) => { $('bar').hidden = false; $('barfill').style.width = pct.toFixed(1) + '%'; $('bartext').textContent = text; };
+  const dl = {};
+  const call = (msg, transfer) => new Promise((resolve, reject) => {
+    w.onmessage = ({ data }) => {
+      if (data.type === 'progress' && data.total) {
+        dl[data.file] = { l: data.status === 'done' ? data.total : data.loaded, t: data.total };
+        let l = 0, t = 0; for (const f of Object.values(dl)) { l += f.l; t += f.t; }
+        bar(l / t * 100, `Downloading Large v3 Turbo (once): ${(l / 1e6).toFixed(0)} of ${(t / 1e6).toFixed(0)} MB`);
+      } else if (data.type === 'status') bar(0, data.text);
+      else if (data.type === 'ready' || data.type === 'result') resolve(data);
+      else if (data.type === 'error') reject(new Error(data.message));
+    };
+    w.postMessage(msg, transfer);
+  });
+  try {
+    bar(0, 'Loading Large v3 Turbo…');
+    await call({ type: 'load', model: TURBO, pref: forceCpu ? 'cpu' : engineSel.value });
+    const texts = []; const t0 = performance.now(); let doneSec = 0;
+    const total = parts.reduce((n, p) => n + p.length / SR, 0);
+    for (let i = 0; i < parts.length; i++) {
+      if (improving !== job) return;
+      const left = doneSec ? ((performance.now() - t0) / 1000 / doneSec) * (total - doneSec) : 0;
+      bar(doneSec / total * 100, `Improving with Large v3 Turbo: part ${i + 1} of ${parts.length}${left ? `, about ${Math.max(1, Math.round(left / 60))} min left` : ''}. You can keep using the page.`);
+      const secs = parts[i].length / SR;
+      const r = await call({ type: 'run', id: i, audio: parts[i], seconds: secs }, [parts[i].buffer]);
+      texts.push(clean(r.text, 99)); doneSec += secs;
+    }
+    if (improving !== job) return;
+    const better = texts.filter(Boolean).join(' ');
+    // Swap the live text of that session for the improved text, if the text around it is unchanged.
+    if (out.value.slice(0, recd.start) === recd.prefix && !live) {
+      const end = out.value.indexOf('\n', recd.start);
+      out.value = recd.prefix + better + (end === -1 ? '' : out.value.slice(end));
+      setHint('Improved: the live text was replaced with the Large v3 Turbo version.');
+    } else {
+      out.value += (out.value.endsWith('\n') || !out.value ? '' : '\n') + '[Improved] ' + better;
+      setHint('Improved text added at the end (the earlier text had been edited, so it was kept).');
+    }
+    store.set('transcript', out.value); store.set('have:' + TURBO, '1');
+    lastRec = null;
+  } catch (e) {
+    if (improving === job) setHint('Could not improve: ' + e.message + (GPU_ERR.test(e.message) ? ' Your GPU ran out of resources; try Engine: CPU only (slower) and Improve again.' : ''));
+  } finally {
+    if (improving === job) { w.terminate(); improving = null; $('bar').hidden = true; $('improve').hidden = true; offerImprove(); }
+  }
 };
 
 // ---------- Footer actions ----------

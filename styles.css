@@ -41,6 +41,7 @@ button:disabled { opacity: .5; cursor: default; }
 .src { background: var(--brand); color: #fff; border-color: var(--brand); font-weight: 600; }
 .src .ico { font-size: 12px; opacity: .85; }
 .src.on { background: var(--accent); border-color: var(--accent); }
+.improve { background: var(--panel); color: var(--ink); border: 2px solid var(--accent); font-weight: 700; }
 .stop { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 700; }
 .bar { position: relative; height: 26px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); overflow: hidden; }
 #barfill { height: 100%; width: 0; background: color-mix(in srgb, var(--accent) 45%, transparent); transition: width .2s; }
