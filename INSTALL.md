@@ -60,9 +60,10 @@ iPhones only allow the microphone and files. Apple doesn't let any app listen to
 
 | Model | Download | Speed | Urdu accuracy |
 |---|---|---|---|
+| **Google (online, Chrome), the default** | none | instant | **best**, but microphone only and needs internet |
 | Tiny | ≈ 40–80 MB | fastest | rough |
 | Base | ≈ 80–150 MB | fast, good for phones | fair |
-| **Small (default)** | ≈ 250–600 MB | good on most laptops | **good, the best balance** |
+| Small | ≈ 250–600 MB | good on most laptops | good, the best offline balance |
 | Large v3 Turbo | ≈ 0.6–1.1 GB | needs a strong graphics card | best |
 
 The size depends on whether your device uses its graphics card (GPU) or the processor (CPU). The app chooses automatically.
@@ -70,7 +71,7 @@ The status line shows which one it uses. Each model downloads once. **Delete dow
 
 ## Good to know
 
-- **Online mic (Google)** is optional. It uses the speech service built into Chrome: it's fast and free, but it works with the **microphone only**, needs internet, and sends your audio to Google. Everything else in the app stays offline.
+- **Google (online)** is the default in the Model menu. It uses the speech service built into Chrome: it's fast and free, but it works with the **microphone only**, needs internet, and sends your audio to Google. Nothing downloads while it's selected. Pick any other model for offline use and for tab audio, screen audio and files.
 - **Improve with Large v3 Turbo** appears after you stop a live session. It rewrites that recording with the most accurate model in the background (on a laptop GPU this takes a few times the length of the audio).
 
 - Text is always written in Urdu script. If the speaker uses English or another language, Whisper usually still writes Urdu (often translated or transliterated), but the result is less reliable than for Urdu speech.

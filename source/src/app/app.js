@@ -11,7 +11,11 @@ const MODELS = [
   { id: 'onnx-community/whisper-small', name: 'Small', size: '≈ 250–600 MB', note: 'recommended' },
   { id: 'onnx-community/whisper-large-v3-turbo', name: 'Large v3 Turbo', size: '≈ 0.6–1.1 GB', note: 'most accurate, strong GPU' },
 ];
-const DEFAULT_MODEL = 'onnx-community/whisper-small';
+const GOOGLE = 'google';
+const HAS_GOOGLE = !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+if (HAS_GOOGLE) MODELS.unshift({ id: GOOGLE, name: 'Google (online, Chrome)', size: 'no download', note: 'best Urdu, mic only, needs internet' });
+const DEFAULT_MODEL = HAS_GOOGLE ? GOOGLE : 'onnx-community/whisper-small';
+const isGoogle = () => modelSel.value === GOOGLE;
 const SR = 16000;
 const $ = (id) => document.getElementById(id);
 const store = {
@@ -22,7 +26,8 @@ const store = {
 // ---------- UI setup ----------
 const modelSel = $('model'), engineSel = $('engine'), out = $('out');
 modelSel.innerHTML = MODELS.map(m => `<option value="${m.id}">${m.name}: ${m.note} (${m.size})</option>`).join('');
-modelSel.value = store.get('model', DEFAULT_MODEL);
+modelSel.value = store.get('model2', DEFAULT_MODEL);   // new key: everyone starts on the new default once
+if (!modelSel.value) modelSel.value = DEFAULT_MODEL;
 engineSel.value = store.get('engine', 'auto');
 out.value = store.get('transcript', '');
 out.addEventListener('input', () => store.set('transcript', out.value));
@@ -56,6 +61,7 @@ let busy = false, nextId = 1;
 const callbacks = new Map();
 
 function loadModel() {
+  if (isGoogle()) return;   // Google mode needs no download
   ready = false; loading = true; files = {};
   freshWorker();
   const m = MODELS.find(x => x.id === modelSel.value);
@@ -103,7 +109,7 @@ function onWorkerMessage({ data }) {
     const eng = device === 'webgpu' ? `GPU (${data.gpuName}${data.f16 ? ', fp16' : ''})` : `CPU (${data.cpuThreads} thread${data.cpuThreads === 1 ? '' : 's'})`;
     setStatus(`Ready: ${m?.name ?? ''} on ${eng}. Speed test: ${passSec.toFixed(1)} s per pass. Works offline.`);
     if (passSec > 4) {
-      const better = MODELS.findIndex(x => x.id === data.model) > 2 ? 'Small' : 'Base';
+      const better = data.model.includes('turbo') ? 'Small' : 'Base';
       setHint(`This model is slow on this device (${passSec.toFixed(1)} s per pass), so live text will lag by about ${Math.round(liveWindow().min + passSec * 2)} s or more. For live listening try ${better}; keep this one for audio files.`);
     } else if (!gpuFailures) setHint('');
     try { navigator.storage?.persist?.(); } catch {}
@@ -201,7 +207,21 @@ function pump() {
   updateBacklog();
 }
 
-modelSel.onchange = () => { store.set('model', modelSel.value); gpuFailures = 0; forceCpu = false; loadModel(); };
+modelSel.onchange = async () => {
+  store.set('model2', modelSel.value); gpuFailures = 0; forceCpu = false;
+  if (online) stopOnline();
+  if (live) await stopLive();
+  if (isGoogle()) {
+    if (worker) { worker.terminate(); worker = null; ready = false; loading = false; }   // free memory
+    showGoogleStatus();
+  } else loadModel();
+  updateButtons();
+};
+function showGoogleStatus() {
+  setStatus('Google speech (online): press Microphone to start. Microphone only, needs internet; nothing to download.');
+  setHint('');
+}
+const NEED_OFFLINE = 'Tab audio, screen audio and audio files use an offline model. Choose one in the Model menu (Small recommended); it downloads once.';
 engineSel.onchange = () => { store.set('engine', engineSel.value); gpuFailures = 0; forceCpu = false; loadModel(); };
 
 // ---------- Text output ----------
@@ -392,12 +412,14 @@ let stopping = false;
 
 function updateButtons() {
   $('forget').disabled = loading;
-  $('dl').hidden = ready || loading;
+  $('dl').hidden = ready || loading || isGoogle();
+  $('engine').hidden = isGoogle();
 }
 $('dl').onclick = () => loadModel();
 
 // Microphone
 $('mic').onclick = async () => {
+  if (isGoogle()) { if (online) stopOnline(); else { cancelImprove(); await stopLive(); startOnline(); } return; }
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
     await startLive(stream, 'mic', 'microphone');
@@ -408,6 +430,7 @@ $('mic').onclick = async () => {
 
 // Screen / system audio (desktop Chrome/Edge). On Windows, choose "Entire screen" and tick "Share system audio".
 $('screen').onclick = async () => {
+  if (isGoogle()) { setHint(NEED_OFFLINE); return; }
   try {
     const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, systemAudio: 'include', selfBrowserSurface: 'exclude' });
     stream.getVideoTracks().forEach(t => t.stop());
@@ -420,6 +443,7 @@ $('screen').onclick = async () => {
 
 // Tab audio (extension only): the toolbar icon hands us a capture id for the current tab.
 async function startTab(streamId, title) {
+  if (isGoogle()) { setHint(NEED_OFFLINE + ' Then click the extension icon on the tab again.'); return; }
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: { mandatory: { chromeMediaSource: 'tab', chromeMediaSourceId: streamId } }, video: false,
@@ -447,6 +471,7 @@ if (IS_EXT) {
 
 // ---------- Audio files ----------
 let fileBusy = false;
+document.querySelector('label.file').addEventListener('click', (e) => { if (isGoogle()) { e.preventDefault(); setHint(NEED_OFFLINE); } });
 $('file').onchange = async (ev) => {
   const f = ev.target.files?.[0]; ev.target.value = '';
   if (!f) return;
@@ -582,20 +607,20 @@ $('improve').onclick = async () => {
 // Free and fast, but microphone only and it sends audio to Google, so it needs internet.
 const SR_API = window.SpeechRecognition || window.webkitSpeechRecognition;
 let online = null;
-$('online').hidden = !SR_API;
+$('online').hidden = true;   // Google mode is chosen in the Model menu and started with Microphone
 
 function stopOnline() {
   if (!online) return;
   const o = online; online = null;
   try { o.rec.abort(); } catch {}
   $('interim').hidden = true; $('interim').textContent = '';
-  $('online').classList.remove('on');
+  $('online').classList.remove('on'); $('mic').classList.remove('on');
   $('live').hidden = true;
   if (!live && !fileBusy && !stopping) $('stop').hidden = true;
 }
 
 function startOnline() {
-  if (!navigator.onLine) { setHint('Online mode needs internet. Use "Microphone" for offline transcription.'); return; }
+  if (!navigator.onLine) { setHint('Google mode needs internet. To keep going, switch the Model menu to an offline model (Small) to work without internet.'); return; }
   const rec = new SR_API();
   rec.lang = 'ur-PK';
   rec.continuous = true;
@@ -616,9 +641,9 @@ function startOnline() {
     if (online !== o) return;
     const msg = {
       'not-allowed': 'Microphone or speech service blocked. Allow the microphone for this page and try again.',
-      'service-not-allowed': 'Chrome\'s speech service is not available here. Use "Microphone" (offline) instead.',
-      'network': 'Online mode lost its internet connection. Use "Microphone" for offline transcription.',
-      'language-not-supported': 'This browser\'s online speech service does not support Urdu. Use "Microphone" (offline).',
+      'service-not-allowed': 'Chrome\'s speech service is not available here. Instead, switch the Model menu to an offline model (Small) to work without internet.',
+      'network': 'Google mode lost its internet connection. To keep going, switch the Model menu to an offline model (Small) to work without internet.',
+      'language-not-supported': 'This browser\'s speech service does not support Urdu. Instead, switch the Model menu to an offline model (Small) to work without internet.',
       'audio-capture': 'No microphone found.',
     }[e.error];
     if (msg) { setHint(msg); stopOnline(); }
@@ -628,17 +653,17 @@ function startOnline() {
     if (online !== o) return;
     // only count quick failures (ended within 1.5 s); normal pauses just restart
     if (Date.now() - o.t < 1500) o.fails++; else o.fails = 0;
-    if (o.fails > 5) { setHint('Online mode keeps stopping. Check your internet, or use "Microphone" (offline).'); stopOnline(); return; }
+    if (o.fails > 5) { setHint('Google mode keeps stopping. Check your internet, or switch the Model menu to an offline model (Small) to work without internet.'); stopOnline(); return; }
     setTimeout(() => { if (online === o) try { o.t = Date.now(); rec.start(); } catch { stopOnline(); } }, 250);
   };
-  try { rec.start(); } catch (e) { setHint('Could not start online mode: ' + e.message); online = null; return; }
+  try { rec.start(); } catch (e) { setHint('Could not start Google mode: ' + e.message); online = null; return; }
   if (out.value && !out.value.endsWith('\n')) { out.value += '\n'; store.set('transcript', out.value); }
   lastText = '';
-  $('online').classList.add('on');
+  $('online').classList.add('on'); $('mic').classList.add('on');
   $('live').hidden = false; $('livetext').textContent = 'Listening online (Google, microphone only)';
   $('level').style.width = '0';
   $('stop').hidden = false;
-  setHint('Online mode: microphone only, needs internet, audio goes to Google. Grey text is the draft; it turns final in the box below.');
+  setHint('Google mode: microphone only, needs internet, audio goes to Google. Grey text is the draft; it turns final in the box below.');
 }
 
 $('online').onclick = async () => {
@@ -646,7 +671,7 @@ $('online').onclick = async () => {
   cancelImprove(); await stopLive();
   startOnline();
 };
-window.addEventListener('offline', () => { if (online) { setHint('Internet lost: online mode stopped. Use "Microphone" for offline transcription.'); stopOnline(); } });
+window.addEventListener('offline', () => { if (online) { setHint('Internet lost, so Google mode stopped. To keep going, switch the Model menu to an offline model (Small) to work without internet.'); stopOnline(); } });
 
 // ---------- Footer actions ----------
 $('copy').onclick = async () => {
@@ -682,7 +707,8 @@ $('forget').onclick = async () => {
 
 // ---------- Start ----------
 window.addEventListener('online', () => { if (!ready && !loading && store.get('have:' + modelSel.value, '')) loadModel(); });
-if (store.get('have:' + modelSel.value, '')) loadModel();
+if (isGoogle()) { showGoogleStatus(); updateButtons(); }
+else if (store.get('have:' + modelSel.value, '')) loadModel();
 else {
   const m = MODELS.find(x => x.id === modelSel.value);
   updateButtons();
